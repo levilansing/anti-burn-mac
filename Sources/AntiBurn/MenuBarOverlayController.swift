@@ -183,6 +183,13 @@ enum MenuBarIntentState: String {
     case previewDim = "Test Preview (Forced Dim)"
 }
 
+/// Unconstrained borderless non-activating panel so AppKit never pushes menu bar overlays down below the menu bar!
+private final class UnconstrainedOverlayPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        return frameRect
+    }
+}
+
 final class MenuBarOverlayController {
     private var windowsByDisplay: [CGDirectDisplayID: NSPanel] = [:]
     private var viewsByDisplay: [CGDirectDisplayID: MenuBarDimView] = [:]
@@ -277,15 +284,15 @@ final class MenuBarOverlayController {
                 existingView.updateAppearance()
                 existingWin.orderFrontRegardless()
             } else {
-                let win = NSPanel(
+                let win = UnconstrainedOverlayPanel(
                     contentRect: frame,
                     styleMask: [.borderless, .nonactivatingPanel],
                     backing: .buffered,
                     defer: false
                 )
-                win.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-                win.isFloatingPanel = true
                 win.hidesOnDeactivate = false
+                win.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+                win.setFrame(frame, display: false)
                 win.isOpaque = false
                 win.backgroundColor = .clear
                 win.hasShadow = false

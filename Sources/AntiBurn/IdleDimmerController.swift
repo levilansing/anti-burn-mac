@@ -6,6 +6,12 @@ enum IdleDimMethod: String {
     case softwareOverlay = "Full-Screen Dimming Overlay"
 }
 
+private final class UnconstrainedIdleOverlayPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        return frameRect
+    }
+}
+
 final class IdleDimmerController {
     private var overlayWindows: [CGDirectDisplayID: NSPanel] = [:]
 
@@ -233,15 +239,15 @@ final class IdleDimmerController {
                 win.setFrame(screen.frame, display: true)
             }
         } else {
-            let newWin = NSPanel(
+            let newWin = UnconstrainedIdleOverlayPanel(
                 contentRect: screen.frame,
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
-            newWin.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
-            newWin.isFloatingPanel = true
             newWin.hidesOnDeactivate = false
+            newWin.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+            newWin.setFrame(screen.frame, display: false)
             newWin.isOpaque = false
             newWin.backgroundColor = .black
             newWin.hasShadow = false

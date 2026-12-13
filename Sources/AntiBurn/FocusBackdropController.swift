@@ -409,9 +409,8 @@ final class FocusBackdropController {
             backing: .buffered,
             defer: false
         )
-        win.level = .normal
-        win.isFloatingPanel = false
         win.hidesOnDeactivate = false
+        win.level = .normal
         win.isOpaque = false
         win.backgroundColor = rounded ? .clear : .black
         win.hasShadow = false
