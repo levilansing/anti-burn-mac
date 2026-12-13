@@ -13,8 +13,11 @@ final class AntiBurnCoordinator: ObservableObject {
     @Published var menuBarVisibilityPercent: Int = 0
     @Published var activeDisplayNames: [String] = []
     @Published var isHDRActiveOnPrimaryTarget: Bool = false
+    @Published var canAdjustHDRBrightness: Bool = false
+    @Published var hdrDisplayBrightness: Double = 0.60
     @Published var activeIdleMethodName: String = "Native HDR / Hardware Brightness"
     @Published var isIdleCurrentlyDimmed: Bool = false
+    private var isUpdatingBrightnessFromSystem = false
 
     private var statusTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
@@ -28,9 +31,9 @@ final class AntiBurnCoordinator: ObservableObject {
 
         refreshDisplayInfo()
 
-        // Subscribe to settings changes
+        // Subscribe to settings changes (immediate on main thread for real-time slider scrubbing)
         AppSettings.shared.objectWillChange
-            .debounce(for: .milliseconds(16), scheduler: RunLoop.main)
+            .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.onSettingsChanged()
             }
@@ -70,6 +73,8 @@ final class AntiBurnCoordinator: ObservableObject {
         refreshDisplayInfo()
         menuBarController.refreshSettings()
         focusBackdropController.updateBackdropOrdering()
+        focusBackdropController.renderBackdrops()
+        idleDimmerController.refreshLiveIfActive()
         pollStatus()
     }
 
@@ -80,11 +85,31 @@ final class AntiBurnCoordinator: ObservableObject {
             return "\(screen.localizedName) (\(hdrTag))"
         }
         if let first = targets.first {
+            let id = first.displayID
             isHDRActiveOnPrimaryTarget = first.isHDRActive
+            canAdjustHDRBrightness = first.isHDRActive && DisplayBrightnessController.shared.canControlHardwareBrightness(for: id)
+            if canAdjustHDRBrightness, let b = DisplayBrightnessController.shared.getUserBaselineBrightness(for: id) {
+                isUpdatingBrightnessFromSystem = true
+                hdrDisplayBrightness = Double(b)
+                isUpdatingBrightnessFromSystem = false
+            }
             activeIdleMethodName = idleDimmerController.activeDimMethod(for: first).rawValue
         } else {
             isHDRActiveOnPrimaryTarget = false
+            canAdjustHDRBrightness = false
             activeIdleMethodName = "No Target External Display"
+        }
+    }
+
+    func setHDRDisplayBrightnessFromUser(_ newValue: Double) {
+        guard !isUpdatingBrightnessFromSystem else { return }
+        let clamped = max(0.02, min(1.0, newValue))
+        hdrDisplayBrightness = clamped
+        for screen in DisplayBrightnessController.shared.targetScreens() where screen.isHDRActive {
+            let id = screen.displayID
+            if DisplayBrightnessController.shared.canControlHardwareBrightness(for: id) {
+                DisplayBrightnessController.shared.setUserBaselineBrightness(Float(clamped), for: id)
+            }
         }
     }
 
@@ -96,6 +121,22 @@ final class AntiBurnCoordinator: ObservableObject {
         isIdleCurrentlyDimmed = idleDimmerController.isIdleDimmed
         menuBarStateText = menuBarController.intentState.rawValue
         menuBarVisibilityPercent = Int((menuBarController.currentVisibility * 100.0).rounded())
+
+        // Sync HDR display brightness slider with System Settings if changed externally
+        if let first = DisplayBrightnessController.shared.targetScreens().first {
+            let id = first.displayID
+            let hdrControllable = first.isHDRActive && DisplayBrightnessController.shared.canControlHardwareBrightness(for: id)
+            if canAdjustHDRBrightness != hdrControllable {
+                canAdjustHDRBrightness = hdrControllable
+            }
+            if hdrControllable, !isIdleCurrentlyDimmed,
+               let sysB = DisplayBrightnessController.shared.getUserBaselineBrightness(for: id),
+               abs(Double(sysB) - hdrDisplayBrightness) > 0.01 {
+                isUpdatingBrightnessFromSystem = true
+                hdrDisplayBrightness = Double(sysB)
+                isUpdatingBrightnessFromSystem = false
+            }
+        }
     }
 
     // MARK: - Instant Test Triggers

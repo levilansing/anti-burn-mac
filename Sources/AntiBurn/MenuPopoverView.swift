@@ -27,8 +27,12 @@ struct MenuPopoverView: View {
                     .labelsHidden()
             }
 
-            // Live Status Pill Card (Idle Timer & Dim Engine only)
+            // Live Idle Timer Row (no box) & Top-Level HDR Display Brightness Slider
             statusSummaryCard
+
+            if coordinator.canAdjustHDRBrightness {
+                hdrBrightnessTopSection
+            }
 
             sectionDivider
 
@@ -110,42 +114,48 @@ struct MenuPopoverView: View {
             .padding(.vertical, 4)
     }
 
-    // MARK: - Live Status Summary Card
+    // MARK: - Live Idle Timer Status Row (No Rounded Box)
     private var statusSummaryCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Label("Idle Timer:", systemImage: "timer")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                Spacer()
-                if let blockReason = coordinator.activityStatus.activeBlockReason {
-                    Text("Paused: \(blockReason)")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.orange)
-                } else if coordinator.isIdleCurrentlyDimmed {
-                    Text("Screen Dimmed")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.cyan)
-                } else {
-                    Text("\(Int(coordinator.activityStatus.idleSeconds))s / \(Int(settings.idleTimeoutSeconds))s")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                }
-            }
-
-            HStack {
-                Label("Dim Engine:", systemImage: "sun.max.trianglebadge.exclamationmark")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text(coordinator.activeIdleMethodName)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
+        HStack {
+            Label("Idle Timer:", systemImage: "timer")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.secondary)
+            Spacer()
+            if let blockReason = coordinator.activityStatus.activeBlockReason {
+                Text("Paused: \(blockReason)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.orange)
+            } else if coordinator.isIdleCurrentlyDimmed {
+                Text("Screen Dimmed")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.cyan)
+            } else {
+                Text("\(Int(coordinator.activityStatus.idleSeconds))s / \(Int(settings.idleTimeoutSeconds))s")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(Color(NSColor.controlBackgroundColor).opacity(0.75))
-        .cornerRadius(8)
+    }
+
+    // MARK: - Top-Level HDR Display Brightness Slider
+    private var hdrBrightnessTopSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label("HDR Display Brightness", systemImage: "sun.max.fill")
+                    .font(.system(size: 11.5, weight: .medium))
+                Spacer()
+                Text("\(Int((coordinator.hdrDisplayBrightness * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { coordinator.hdrDisplayBrightness },
+                    set: { coordinator.setHDRDisplayBrightnessFromUser($0) }
+                ),
+                in: 0.02...1.0
+            )
+            .controlSize(.small)
+        }
     }
 
     // MARK: - Tab 0: Menu Bar Protection & Intent
@@ -299,7 +309,10 @@ struct MenuPopoverView: View {
                 title: "Screen Dimming Amount",
                 value: $settings.idleDimAmount,
                 range: 0.01...0.85,
-                format: { "\(Int(($0 * 100).rounded()))%" }
+                format: { "\(Int(($0 * 100).rounded()))%" },
+                onEditingChanged: { editing in
+                    coordinator.idleDimmerController.setSliderScrubbing(editing)
+                }
             )
 
             Toggle("Use Native HDR Brightness Control When in HDR", isOn: $settings.preferHardwareBrightnessInHDR)
@@ -340,7 +353,10 @@ struct MenuPopoverView: View {
                     title: "Backdrop Dimming Opacity",
                     value: $settings.focusBackdropDimStrength,
                     range: 0.01...0.75,
-                    format: { "\(Int(($0 * 100).rounded()))%" }
+                    format: { "\(Int(($0 * 100).rounded()))%" },
+                    onEditingChanged: { editing in
+                        coordinator.focusBackdropController.setSliderScrubbing(editing)
+                    }
                 )
 
                 HStack(spacing: 6) {
@@ -382,7 +398,8 @@ struct MenuPopoverView: View {
         title: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
-        format: (Double) -> String
+        format: (Double) -> String,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -393,7 +410,7 @@ struct MenuPopoverView: View {
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(.secondary)
             }
-            Slider(value: value, in: range)
+            Slider(value: value, in: range, onEditingChanged: onEditingChanged)
                 .controlSize(.small)
         }
     }

@@ -27,6 +27,7 @@ final class FocusBackdropController {
 
     private var isPreviewForced: Bool = false
     private var previewEndTime: TimeInterval = 0
+    private var isScrubbingOpacitySlider: Bool = false
 
     private var globalMouseDownMonitor: Any?
     private var globalKeyMonitor: Any?
@@ -62,6 +63,12 @@ final class FocusBackdropController {
             self,
             selector: #selector(activeAppDidChange),
             name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(activeAppDidChange),
+            name: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil
         )
 
@@ -103,6 +110,16 @@ final class FocusBackdropController {
         updateBackdropOrdering()
     }
 
+    func setSliderScrubbing(_ scrubbing: Bool) {
+        isScrubbingOpacitySlider = scrubbing
+        if scrubbing {
+            globalProgress = 1.0
+            targetGlobalProgress = 1.0
+        }
+        updateBackdropOrdering()
+        renderBackdrops()
+    }
+
     @objc private func activeAppDidChange(_ note: Notification) {
         updateBackdropOrdering()
     }
@@ -114,7 +131,7 @@ final class FocusBackdropController {
         }
 
         let settings = AppSettings.shared
-        let active = settings.isEnabled && (settings.focusBackdropDimmingEnabled || isPreviewForced)
+        let active = settings.isEnabled && (settings.focusBackdropDimmingEnabled || isPreviewForced || isScrubbingOpacitySlider)
 
         guard active else {
             targetGlobalProgress = 0.0
@@ -124,7 +141,22 @@ final class FocusBackdropController {
             return
         }
 
+        // Check if the current Space has a full-screen window (covers >= 98% of the screen, including y == 0 where the menu bar normally sits):
+        // In a full-screen Space, there is no background desktop to dim, and `.fullScreenAuxiliary` windows sit ABOVE full-screen apps!
+        if isFullScreenWindowActiveOnAnyTargetScreen() {
+            targetGlobalProgress = 0.0
+            globalProgress = 0.0
+            currentFocusedWID = nil
+            currentFocusedPID = 0
+            outgoingFocusedWID = nil
+            renderBackdrops()
+            return
+        }
+
         targetGlobalProgress = 1.0
+        if isScrubbingOpacitySlider {
+            globalProgress = 1.0
+        }
 
         guard let (newWID, newPID, newBounds, oldStillExists) = findFocusedWindowInfo(singleWindowOnly: settings.focusSingleWindowOnly) else {
             // Every single window on screen was hidden or closed!
@@ -153,6 +185,19 @@ final class FocusBackdropController {
             return
         }
 
+        // If `oldWID` and `newWID` have the same footprint (e.g. a shared window and its Microsoft Teams red border
+        // or WebView overlay swapping z-order), anchor `bWin` below the new bottom-most window of the pair
+        // immediately without triggering an `outWin` dimming transition over the active window!
+        if isSameWindowFootprint(currentFocusedBounds, newBounds) {
+            currentFocusedWID = newWID
+            currentFocusedPID = newPID
+            currentFocusedBounds = newBounds
+            outgoingWIDStillOnScreen = false
+            windowSwitchProgress = 1.0
+            renderBackdrops()
+            return
+        }
+
         // Ignore transient child/autocomplete popups of the SAME application (e.g., Safari URL bar dropdown)
         if newPID == currentFocusedPID && oldStillExists {
             let oldArea = currentFocusedBounds.width * currentFocusedBounds.height
@@ -162,7 +207,7 @@ final class FocusBackdropController {
             }
         }
 
-        if globalProgress > 0.5 {
+        if globalProgress > 0.5 && (settings.focusSingleWindowOnly || newPID != currentFocusedPID) {
             outgoingFocusedWID = oldWID
             outgoingFocusedBounds = currentFocusedBounds
             outgoingWIDStillOnScreen = oldStillExists
@@ -175,7 +220,9 @@ final class FocusBackdropController {
             currentFocusedWID = newWID
             currentFocusedPID = newPID
             currentFocusedBounds = newBounds
-            outgoingWIDStillOnScreen = oldStillExists
+            outgoingWIDStillOnScreen = false
+            windowSwitchProgress = 1.0
+            renderBackdrops()
         }
     }
 
@@ -210,7 +257,7 @@ final class FocusBackdropController {
         }
     }
 
-    private func renderBackdrops() {
+    func renderBackdrops() {
         NSAnimationContext.beginGrouping()
         NSAnimationContext.current.duration = 0
         CATransaction.begin()
@@ -313,7 +360,9 @@ final class FocusBackdropController {
         win.hasShadow = false
         win.ignoresMouseEvents = true
         win.animationBehavior = .none
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        // Do NOT include `.fullScreenAuxiliary` on Focus Dim windows!
+        // `.fullScreenAuxiliary` forces windows into full-screen Spaces AND places them in a sub-layer ABOVE the full-screen app!
+        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
         win.alphaValue = 0.0
 
         if rounded {
@@ -330,6 +379,79 @@ final class FocusBackdropController {
         return win
     }
 
+    private func isFullScreenWindowActiveOnAnyTargetScreen() -> Bool {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let screens = DisplayBrightnessController.shared.targetScreens()
+        guard !screens.isEmpty,
+              let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+
+        let myBackdropNums = Set(
+            backdropWindows.values.map { $0.windowNumber } +
+            outgoingFadeWindows.values.map { $0.windowNumber }
+        )
+
+        var hiddenPIDs = Set<pid_t>()
+        for app in NSWorkspace.shared.runningApplications where app.isHidden {
+            hiddenPIDs.insert(app.processIdentifier)
+        }
+
+        let primaryH = NSScreen.screens.first?.frame.height ?? screens.first?.frame.height ?? 1440.0
+        let cgScreenRects: [CGRect] = screens.map { screen in
+            CGRect(
+                x: screen.frame.minX,
+                y: primaryH - screen.frame.maxY,
+                width: screen.frame.width,
+                height: screen.frame.height
+            )
+        }
+
+        for info in windowList {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != myPID,
+                  !hiddenPIDs.contains(pid),
+                  let wid = info[kCGWindowNumber as String] as? Int,
+                  !myBackdropNums.contains(wid),
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer >= 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let x = bounds["X"] as? Double,
+                  let y = bounds["Y"] as? Double,
+                  let w = bounds["Width"] as? Double,
+                  let h = bounds["Height"] as? Double else {
+                continue
+            }
+            let ownerName = info[kCGWindowOwnerName as String] as? String ?? ""
+            let windowName = info[kCGWindowName as String] as? String ?? ""
+            if windowName == "Fullscreen Backdrop" {
+                return true
+            }
+            if ownerName == "Window Server" || ownerName == "Dock" || ownerName == "Wallpaper" || ownerName == "Control Center" || ownerName == "Notification Center" {
+                continue
+            }
+            let winRect = CGRect(x: x, y: y, width: w, height: h)
+            for cgScreenRect in cgScreenRects {
+                let intersection = winRect.intersection(cgScreenRect)
+                guard !intersection.isNull else { continue }
+                // Any app window covering >= 98% of width and >= 98% of full screen height (covers menu bar strip too)
+                if intersection.width >= cgScreenRect.width * 0.98 &&
+                   intersection.height >= cgScreenRect.height * 0.98 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func isSameWindowFootprint(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 24.0) -> Bool {
+        guard a.width > 0, a.height > 0, b.width > 0, b.height > 0 else { return false }
+        return abs(a.minX - b.minX) <= tolerance &&
+               abs(a.minY - b.minY) <= tolerance &&
+               abs(a.maxX - b.maxX) <= tolerance &&
+               abs(a.maxY - b.maxY) <= tolerance
+    }
+
     private func findFocusedWindowInfo(singleWindowOnly: Bool) -> (Int, pid_t, CGRect, Bool)? {
         let myPID = ProcessInfo.processInfo.processIdentifier
 
@@ -342,15 +464,31 @@ final class FocusBackdropController {
             outgoingFadeWindows.values.map { $0.windowNumber }
         )
 
-        // Track hidden applications so we immediately ignore windows of an app being hidden via Cmd-H!
-        // When Cmd-H is pressed, NSRunningApplication.isHidden becomes true before WindowServer finishes
-        // removing its windows from CGWindowList or moving them to the back of the z-order!
+        // Track hidden applications and `.regular` GUI applications so we ignore hidden apps (Cmd-H)
+        // and background `.accessory` helper processes (e.g. Microsoft Teams WebView, Notification Center, SideStage).
         var hiddenPIDs = Set<pid_t>()
-        for app in NSWorkspace.shared.runningApplications where app.isHidden {
-            hiddenPIDs.insert(app.processIdentifier)
+        var regularPIDs = Set<pid_t>()
+        for app in NSWorkspace.shared.runningApplications {
+            if app.isHidden {
+                hiddenPIDs.insert(app.processIdentifier)
+            } else if app.activationPolicy == .regular {
+                regularPIDs.insert(app.processIdentifier)
+            }
         }
 
-        func isValidStandardWindow(_ info: [String: Any]) -> Bool {
+        func windowRect(_ info: [String: Any]) -> CGRect? {
+            guard let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let x = bounds["X"] as? Double,
+                  let y = bounds["Y"] as? Double,
+                  let w = bounds["Width"] as? Double,
+                  let h = bounds["Height"] as? Double else {
+                return nil
+            }
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+
+        // Matches both standard windows and layer-0 companion overlays (e.g. Microsoft Teams red border or WebView child window)
+        func isCandidateLayer0Window(_ info: [String: Any]) -> Bool {
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                   pid != myPID,
                   !hiddenPIDs.contains(pid),
@@ -358,51 +496,107 @@ final class FocusBackdropController {
                   !myBackdropNums.contains(wid),
                   let layer = info[kCGWindowLayer as String] as? Int,
                   layer == 0,
-                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
-                  let w = bounds["Width"] as? Double,
-                  let h = bounds["Height"] as? Double else {
+                  let rect = windowRect(info) else {
                 return false
             }
             let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
-            return w >= 220 && h >= 160 && alpha > 0.15
+            return rect.width >= 220 && rect.height >= 160 && alpha > 0.15
         }
 
-        guard let topStandardWin = windowList.first(where: { isValidStandardWindow($0) }),
-              let topPID = topStandardWin[kCGWindowOwnerPID as String] as? pid_t else {
+        func isValidStandardWindow(_ info: [String: Any]) -> Bool {
+            guard isCandidateLayer0Window(info),
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t else {
+                return false
+            }
+            return regularPIDs.contains(pid)
+        }
+
+        // Prioritize the actual active/frontmost application so a screen-sharing border overlay from a background app
+        // (e.g. Microsoft Teams drawing a red border at layer 0 over a shared Chrome/Safari/VS Code window)
+        // is never mistaken for the focused application!
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let topPID: pid_t
+        if let fPID = frontmostPID,
+           regularPIDs.contains(fPID),
+           windowList.contains(where: { ($0[kCGWindowOwnerPID as String] as? pid_t) == fPID && isValidStandardWindow($0) }) {
+            topPID = fPID
+        } else if let firstWin = windowList.first(where: { isValidStandardWindow($0) }),
+                  let firstPID = firstWin[kCGWindowOwnerPID as String] as? pid_t {
+            topPID = firstPID
+        } else {
             return nil
         }
 
-        let appWindows = windowList.filter { info in
+        let rawAppWindows = windowList.filter { info in
             (info[kCGWindowOwnerPID as String] as? pid_t) == topPID && isValidStandardWindow(info)
         }
 
+        // If the focused app itself is a screen-sharing app (e.g. Microsoft Teams) that currently has both its own window
+        // AND a red screen-sharing border window sitting over another app's window, exclude the border window!
+        let otherAppRects: [CGRect] = windowList.compactMap { info in
+            guard isValidStandardWindow(info),
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != topPID else {
+                return nil
+            }
+            return windowRect(info)
+        }
+        let filteredAppWindows = rawAppWindows.filter { info in
+            guard let r = windowRect(info) else { return false }
+            let matchesOtherAppWindow = otherAppRects.contains { isSameWindowFootprint(r, $0) }
+            return !matchesOtherAppWindow
+        }
+        let appWindows = filteredAppWindows.isEmpty ? rawAppWindows : filteredAppWindows
+
         guard let targetEntry = (singleWindowOnly ? appWindows.first : appWindows.last),
-              let wid = targetEntry[kCGWindowNumber as String] as? Int,
-              let boundsDict = targetEntry[kCGWindowBounds as String] as? [String: Any] else {
+              let rawWID = targetEntry[kCGWindowNumber as String] as? Int,
+              let rect = windowRect(targetEntry) else {
             return nil
         }
 
-        let rect = CGRect(
-            x: boundsDict["X"] as? Double ?? 0,
-            y: boundsDict["Y"] as? Double ?? 0,
-            width: boundsDict["Width"] as? Double ?? 0,
-            height: boundsDict["Height"] as? Double ?? 0
-        )
+        // Co-located composite window anchoring:
+        // When sharing a window in Microsoft Teams (or viewing a WebView-backed window), a companion border/WebView window
+        // with the exact same footprint sits directly above or below `targetEntry` at layer == 0.
+        // If that companion window sits directly below `targetEntry` (e.g. right when the shared window is clicked, before
+        // Teams re-orders its red border back to the top), anchor `bWin` below the bottom-most window of the co-located pair
+        // so `bWin` NEVER wedges between the shared window and its red border!
+        var wid = rawWID
+        if let targetIdx = windowList.firstIndex(where: { ($0[kCGWindowNumber as String] as? Int) == rawWID }) {
+            for info in windowList[(targetIdx + 1)...] {
+                guard isCandidateLayer0Window(info),
+                      let otherWID = info[kCGWindowNumber as String] as? Int,
+                      let otherRect = windowRect(info) else {
+                    continue
+                }
+                if isSameWindowFootprint(rect, otherRect) {
+                    wid = otherWID
+                } else if !singleWindowOnly && (info[kCGWindowOwnerPID as String] as? pid_t) == topPID {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
 
         let checkID = (currentFocusedWID != wid) ? currentFocusedWID : outgoingFocusedWID
         var oldStillExists = false
         if let checkID = checkID,
            let oldIdx = windowList.firstIndex(where: {
                ($0[kCGWindowNumber as String] as? Int) == checkID &&
-               isValidStandardWindow($0)
+               isCandidateLayer0Window($0)
            }),
-           let newIdx = windowList.firstIndex(where: { ($0[kCGWindowNumber as String] as? Int) == wid }) {
-            // Only order `bWin` below `oldWID` if `oldWID` is still a valid, unhidden window AND
-            // no other application's standard window sits ABOVE `oldWID` (except `wid` itself)!
-            // When an app hides (Cmd-H), WindowServer pushes `oldWID` to the back of the z-order before removing it;
-            // if we ordered `bWin` below `oldWID` while `oldWID` was at the back, `bWin` would drop behind ALL windows!
+           let newIdx = windowList.firstIndex(where: { ($0[kCGWindowNumber as String] as? Int) == wid }),
+           newIdx < oldIdx {
+            // Only order `bWin` below `oldWID` if `oldWID` is still a valid, unhidden window below `wid` (`newIdx < oldIdx`)
+            // AND no other application's standard window sits ABOVE `oldWID` (except `wid`, co-located border windows, or same-app windows in multi-window mode)!
             let intermediateStandardWindows = windowList[newIdx..<oldIdx].filter { info in
                 guard let wNum = info[kCGWindowNumber as String] as? Int else { return false }
+                if !singleWindowOnly && (info[kCGWindowOwnerPID as String] as? pid_t) == topPID {
+                    return false
+                }
+                if let r = windowRect(info), isSameWindowFootprint(rect, r) {
+                    return false
+                }
                 return wNum != wid && wNum != checkID && isValidStandardWindow(info)
             }
             oldStillExists = intermediateStandardWindows.isEmpty

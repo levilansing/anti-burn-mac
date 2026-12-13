@@ -17,6 +17,7 @@ final class IdleDimmerController {
 
     private var previewEndTime: TimeInterval = 0
     private var previewInitialIdleSeconds: Double = 0
+    private var isScrubbingIdleSlider: Bool = false
     private var animTimer: Timer?
     private var lastFrameTime: TimeInterval = CACurrentMediaTime()
 
@@ -59,8 +60,33 @@ final class IdleDimmerController {
         isIdleDimmed = false
     }
 
+    func setSliderScrubbing(_ scrubbing: Bool) {
+        isScrubbingIdleSlider = scrubbing
+        if scrubbing {
+            targetDimProgress = 1.0
+            currentDimProgress = 1.0
+            isIdleDimmed = true
+            applyDimProgressToScreens(1.0)
+        } else {
+            targetDimProgress = 0.0
+            isIdleDimmed = false
+        }
+    }
+
+    func refreshLiveIfActive() {
+        if isScrubbingIdleSlider || currentDimProgress > 0.001 {
+            applyDimProgressToScreens(currentDimProgress)
+        }
+    }
+
     /// Called periodically by the coordinator with the latest activity status
     func evaluateIdleState(activity: ActivityStatus) {
+        if isScrubbingIdleSlider {
+            targetDimProgress = 1.0
+            isIdleDimmed = true
+            return
+        }
+
         let settings = AppSettings.shared
         guard settings.isEnabled && settings.idleDimmingEnabled else {
             if targetDimProgress > 0 {

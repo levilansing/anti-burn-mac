@@ -93,6 +93,23 @@ final class DisplayBrightnessController {
         return false
     }
 
+    /// Returns the user's current baseline hardware brightness (ignoring temporary idle dimming if active)
+    func getUserBaselineBrightness(for displayID: CGDirectDisplayID) -> Float? {
+        if let saved = savedBaselineBrightness[displayID] {
+            return saved
+        }
+        return getHardwareBrightness(for: displayID)
+    }
+
+    /// Sets the user's baseline hardware brightness directly (and updates saved baseline if currently idle-dimmed)
+    func setUserBaselineBrightness(_ value: Float, for displayID: CGDirectDisplayID) {
+        let clamped = max(0.02, min(1.0, value))
+        if savedBaselineBrightness[displayID] != nil {
+            savedBaselineBrightness[displayID] = clamped
+        }
+        _ = setHardwareBrightness(clamped, for: displayID)
+    }
+
     /// Captures the current user brightness before beginning an idle dim cycle
     func captureBaselineIfNeeded(for displayID: CGDirectDisplayID) {
         if savedBaselineBrightness[displayID] == nil {

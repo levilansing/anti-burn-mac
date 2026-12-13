@@ -4,22 +4,30 @@ import ServiceManagement
 final class LaunchAtLoginManager {
     static let shared = LaunchAtLoginManager()
 
-    private let label = "com.antiburn.mac"
+    private let label = "com.levi.antiburn"
+    private let legacyLabel = "com.antiburn.mac"
 
     private var plistURL: URL {
         let home = URL(fileURLWithPath: NSHomeDirectory())
         return home.appendingPathComponent("Library/LaunchAgents/\(label).plist")
     }
 
+    private var legacyPlistURL: URL {
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        return home.appendingPathComponent("Library/LaunchAgents/\(legacyLabel).plist")
+    }
+
     private init() {}
 
     func setEnabled(_ enabled: Bool) {
+        // Always unregister SMAppService and remove any legacy duplicate plist so only ONE mechanism launches AntiBurn at login!
+        try? SMAppService.mainApp.unregister()
+        try? FileManager.default.removeItem(at: legacyPlistURL)
+
         if enabled {
             installLaunchAgent()
-            try? SMAppService.mainApp.register()
         } else {
             removeLaunchAgent()
-            try? SMAppService.mainApp.unregister()
         }
     }
 
@@ -44,5 +52,6 @@ final class LaunchAtLoginManager {
 
     private func removeLaunchAgent() {
         try? FileManager.default.removeItem(at: plistURL)
+        try? FileManager.default.removeItem(at: legacyPlistURL)
     }
 }

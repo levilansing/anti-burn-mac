@@ -13,6 +13,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var localKeyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Ensure only a single instance of AntiBurn runs at any time
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        for app in NSWorkspace.shared.runningApplications where app.processIdentifier != myPID {
+            if app.bundleIdentifier == "com.levi.antiburn" || (app.executableURL?.lastPathComponent == "AntiBurn") {
+                app.terminate()
+            }
+        }
+
         // Run as a menu bar accessory app (no Dock icon)
         NSApp.setActivationPolicy(.accessory)
 
@@ -166,18 +174,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelWindow.orderOut(nil)
     }
 
+    private var menuBrightnessPercentLabel: NSTextField?
+
     private func showQuickContextMenu(_ sender: NSStatusBarButton) {
         let menu = NSMenu()
+        let coordinator = AntiBurnCoordinator.shared
+        coordinator.refreshDisplayInfo()
 
-        let toggleFocusItem = NSMenuItem(
-            title: AppSettings.shared.focusBackdropDimmingEnabled ? "Disable Focus Backdrop Dim" : "Enable Focus Backdrop Dim",
-            action: #selector(quickToggleFocus),
+        if coordinator.canAdjustHDRBrightness {
+            let sliderItem = NSMenuItem()
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 230, height: 48))
+
+            let iconView = NSImageView(frame: NSRect(x: 14, y: 26, width: 14, height: 14))
+            iconView.image = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: "HDR Brightness")
+            iconView.contentTintColor = .secondaryLabelColor
+            container.addSubview(iconView)
+
+            let titleLabel = NSTextField(labelWithString: "HDR Brightness")
+            titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+            titleLabel.textColor = .labelColor
+            titleLabel.frame = NSRect(x: 32, y: 25, width: 130, height: 16)
+            container.addSubview(titleLabel)
+
+            let pct = Int((coordinator.hdrDisplayBrightness * 100.0).rounded())
+            let pctLabel = NSTextField(labelWithString: "\(pct)%")
+            pctLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            pctLabel.textColor = .secondaryLabelColor
+            pctLabel.alignment = .right
+            pctLabel.frame = NSRect(x: 165, y: 25, width: 51, height: 16)
+            container.addSubview(pctLabel)
+            self.menuBrightnessPercentLabel = pctLabel
+
+            let slider = NSSlider(
+                value: coordinator.hdrDisplayBrightness,
+                minValue: 0.02,
+                maxValue: 1.0,
+                target: self,
+                action: #selector(menuBrightnessSliderChanged(_:))
+            )
+            slider.isContinuous = true
+            slider.controlSize = .small
+            slider.frame = NSRect(x: 14, y: 5, width: 202, height: 18)
+            container.addSubview(slider)
+
+            sliderItem.view = container
+            menu.addItem(sliderItem)
+            menu.addItem(.separator())
+        }
+
+        let toggleEnabledItem = NSMenuItem(
+            title: AppSettings.shared.isEnabled ? "Disable AntiBurn" : "Enable AntiBurn",
+            action: #selector(quickToggleEnabled),
             keyEquivalent: ""
         )
-        toggleFocusItem.target = self
-        menu.addItem(toggleFocusItem)
+        toggleEnabledItem.target = self
+        menu.addItem(toggleEnabledItem)
 
-        let openSettingsItem = NSMenuItem(title: "Open Controls & Sliders...", action: #selector(quickOpenPopover), keyEquivalent: ",")
+        let openSettingsItem = NSMenuItem(title: "Open Preferences...", action: #selector(quickOpenPopover), keyEquivalent: ",")
         openSettingsItem.target = self
         menu.addItem(openSettingsItem)
 
@@ -190,6 +243,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
+    }
+
+    @objc private func menuBrightnessSliderChanged(_ sender: NSSlider) {
+        let val = sender.doubleValue
+        AntiBurnCoordinator.shared.setHDRDisplayBrightnessFromUser(val)
+        let pct = Int((val * 100.0).rounded())
+        menuBrightnessPercentLabel?.stringValue = "\(pct)%"
+    }
+
+    @objc private func quickToggleEnabled() {
+        AppSettings.shared.isEnabled.toggle()
     }
 
     @objc private func quickTestMenuBar() {
