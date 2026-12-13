@@ -184,7 +184,7 @@ enum MenuBarIntentState: String {
 }
 
 final class MenuBarOverlayController {
-    private var windowsByDisplay: [CGDirectDisplayID: NSWindow] = [:]
+    private var windowsByDisplay: [CGDirectDisplayID: NSPanel] = [:]
     private var viewsByDisplay: [CGDirectDisplayID: MenuBarDimView] = [:]
 
     private var tickTimer: Timer?
@@ -277,20 +277,23 @@ final class MenuBarOverlayController {
                 existingView.updateAppearance()
                 existingWin.orderFrontRegardless()
             } else {
-                let win = NSWindow(
+                let win = NSPanel(
                     contentRect: frame,
-                    styleMask: [.borderless],
+                    styleMask: [.borderless, .nonactivatingPanel],
                     backing: .buffered,
                     defer: false
                 )
                 win.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+                win.isFloatingPanel = true
+                win.hidesOnDeactivate = false
                 win.isOpaque = false
                 win.backgroundColor = .clear
                 win.hasShadow = false
                 win.ignoresMouseEvents = true
                 // Disable macOS window open/close zoom animation!
                 win.animationBehavior = .none
-                win.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+                // `.transient` hides the menu bar dimming strip automatically during Mission Control / Exposé!
+                win.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
 
                 let dimView = MenuBarDimView(frame: NSRect(origin: .zero, size: frame.size))
                 dimView.currentVisibility = currentVisibility

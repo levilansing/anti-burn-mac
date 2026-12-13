@@ -8,6 +8,7 @@ final class ControlPanelWindow: NSPanel {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
+    private var statusWarningBadge: NSView?
     private var panelWindow: ControlPanelWindow!
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
@@ -33,6 +34,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start OLED protection engines
         AntiBurnCoordinator.shared.start()
 
+        // Monitor Accessibility permission (needed for global keyboard/click detection in Focus Dim)
+        PermissionsManager.shared.onAccessibilityChanged = { [weak self] granted in
+            self?.updateStatusItemPermissionBadge()
+            if granted {
+                self?.reinstallGlobalClickMonitor()
+                AntiBurnCoordinator.shared.focusBackdropController.reinstallGlobalMonitors()
+            }
+        }
+        PermissionsManager.shared.startMonitoring()
+        updateStatusItemPermissionBadge()
+
+        // Prompt for Accessibility on startup if not yet granted
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            PermissionsManager.shared.promptAccessibilityOnStartupIfNeeded()
+        }
+
         // Ensure we always restore hardware brightness if terminated via SIGINT/SIGTERM
         signal(SIGINT) { _ in
             DisplayBrightnessController.shared.restoreAllBaselines()
@@ -45,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PermissionsManager.shared.stopMonitoring()
         AppSettings.shared.showClockRegionGuide = false
         AntiBurnCoordinator.shared.stop()
     }
@@ -61,7 +79,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(handleStatusItemClick(_:))
             button.target = self
             button.sendAction(on: [.leftMouseDown, .rightMouseUp])
+
+            let badge = NSView(frame: NSRect(x: 0, y: 0, width: 7, height: 7))
+            badge.wantsLayer = true
+            badge.layer?.backgroundColor = NSColor.systemOrange.cgColor
+            badge.layer?.cornerRadius = 3.5
+            badge.layer?.borderColor = NSColor.black.withAlphaComponent(0.35).cgColor
+            badge.layer?.borderWidth = 0.75
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            badge.isHidden = PermissionsManager.shared.hasAccessibility
+            button.addSubview(badge)
+            NSLayoutConstraint.activate([
+                badge.widthAnchor.constraint(equalToConstant: 7),
+                badge.heightAnchor.constraint(equalToConstant: 7),
+                badge.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -3),
+                badge.topAnchor.constraint(equalTo: button.topAnchor, constant: 3)
+            ])
+            self.statusWarningBadge = badge
         }
+        updateStatusItemPermissionBadge()
+    }
+
+    private func updateStatusItemPermissionBadge() {
+        let granted = PermissionsManager.shared.hasAccessibility
+        statusWarningBadge?.isHidden = granted
+        statusItem?.button?.toolTip = granted
+            ? "AntiBurn OLED Guard"
+            : "AntiBurn OLED Guard — Accessibility Permission Needed"
     }
 
     private func setupControlPanel() {
@@ -93,10 +137,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hasShadow = true
         // PopUpMenu level sits above the menu bar & our overlay, never clipped by the top edge
         panel.level = .popUpMenu
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
         panel.contentView = visualEffect
         self.panelWindow = panel
 
+        reinstallGlobalClickMonitor()
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            if event.keyCode == 53 { // Escape key
+                self?.closePanel()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func reinstallGlobalClickMonitor() {
+        if let m = globalClickMonitor {
+            NSEvent.removeMonitor(m)
+            globalClickMonitor = nil
+        }
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self, self.panelWindow.isVisible else { return }
             // Ignore clicks directly on the status item button so handleStatusItemClick toggles it cleanly without double-firing
@@ -109,14 +169,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             self.closePanel()
-        }
-
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            if event.keyCode == 53 { // Escape key
-                self?.closePanel()
-                return nil
-            }
-            return event
         }
     }
 
@@ -222,6 +274,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(.separator())
         }
 
+        if !PermissionsManager.shared.hasAccessibility {
+            let permItem = NSMenuItem(
+                title: "⚠️ Grant Accessibility Permission…",
+                action: #selector(quickOpenAccessibilitySettings),
+                keyEquivalent: ""
+            )
+            permItem.target = self
+            menu.addItem(permItem)
+            menu.addItem(.separator())
+        }
+
         let toggleEnabledItem = NSMenuItem(
             title: AppSettings.shared.isEnabled ? "Disable AntiBurn" : "Enable AntiBurn",
             action: #selector(quickToggleEnabled),
@@ -254,6 +317,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quickToggleEnabled() {
         AppSettings.shared.isEnabled.toggle()
+    }
+
+    @objc private func quickOpenAccessibilitySettings() {
+        PermissionsManager.shared.openAccessibilitySettings()
     }
 
     @objc private func quickTestMenuBar() {

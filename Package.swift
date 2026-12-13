@@ -15,6 +15,7 @@ let package = Package(
             path: "Sources/AntiBurn",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("ApplicationServices"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreImage"),
