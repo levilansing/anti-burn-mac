@@ -11,6 +11,17 @@ extension NSScreen {
         CGDisplayIsBuiltin(displayID) != 0
     }
 
+    /// Stable hardware-based key that persists across reboots, port changes, and unplug/replug cycles.
+    var persistentDisplayKey: String {
+        let vendor = CGDisplayVendorNumber(displayID)
+        let model = CGDisplayModelNumber(displayID)
+        let serial = CGDisplaySerialNumber(displayID)
+        if serial != 0 {
+            return "\(vendor)-\(model)-\(serial)"
+        }
+        return "\(vendor)-\(model)-\(localizedName)"
+    }
+
     var isHDRActive: Bool {
         // In macOS, maximumExtendedDynamicRangeColorComponentValue > 1.0 indicates EDR/HDR headroom is currently active,
         // or maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 when HDR mode is enabled in System Settings.
@@ -49,16 +60,12 @@ final class DisplayBrightnessController {
         }
     }
 
-    /// Returns all screens that AntiBurn should protect based on user settings
+    /// Returns all screens that AntiBurn should protect based on per-monitor user preferences
     func targetScreens() -> [NSScreen] {
-        let externalOnly = AppSettings.shared.externalMonitorsOnly
-        let screens = NSScreen.screens
-        if externalOnly {
-            let externals = screens.filter { !$0.isBuiltInDisplay }
-            // If an external monitor is plugged in, return externals; if none plugged in, return empty
-            return externals
+        let settings = AppSettings.shared
+        return NSScreen.screens.filter { screen in
+            settings.isDisplayEnabled(key: screen.persistentDisplayKey, isBuiltIn: screen.isBuiltInDisplay)
         }
-        return screens
     }
 
     func canControlHardwareBrightness(for displayID: CGDirectDisplayID) -> Bool {

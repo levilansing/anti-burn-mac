@@ -1,86 +1,402 @@
 import SwiftUI
+import AppKit
+
+// MARK: - Subtle Always-Visible Outer Scrollbar (AppKit NSScrollView + Unmasked Custom Scrollbar)
+
+private final class FlippedClipView: NSClipView {
+    override var isFlipped: Bool { true }
+}
+
+private final class CustomScrollbarView: NSView {
+    weak var scrollView: NSScrollView?
+    private var isHovered = false
+    private var isScrolling = false
+    private var isDragging = false
+    private var dragStartY: CGFloat = 0
+    private var dragStartScrollY: CGFloat = 0
+    private var scrollFadeWorkItem: DispatchWorkItem?
+    private var trackingAreaRef: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    func pulseScrolling() {
+        isScrolling = true
+        needsDisplay = true
+        scrollFadeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.isScrolling = false
+            self?.needsDisplay = true
+        }
+        scrollFadeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: item)
+    }
+
+    private func thumbGeometry() -> (thumbRect: NSRect, maxScrollY: CGFloat, trackTravel: CGFloat)? {
+        guard let sv = scrollView, let doc = sv.documentView else { return nil }
+        let viewH = sv.contentView.bounds.height
+        let docH = doc.frame.height
+        let maxScrollY = docH - viewH
+        guard maxScrollY > 1.0, viewH > 10 else { return nil }
+
+        let insetY: CGFloat = 6.0
+        let trackH = max(20, bounds.height - insetY * 2)
+        let proportion = max(0.08, min(1.0, viewH / docH))
+        let thumbH = max(26.0, trackH * proportion)
+        let trackTravel = max(1.0, trackH - thumbH)
+
+        let scrollY = max(0, min(maxScrollY, sv.contentView.bounds.origin.y))
+        let frac = scrollY / maxScrollY
+        let thumbY = insetY + frac * trackTravel
+
+        let active = isHovered || isScrolling || isDragging
+        let thumbW: CGFloat = active ? 5.5 : 4.5
+        let rightInset: CGFloat = 4.5
+        let thumbRect = NSRect(
+            x: bounds.width - thumbW - rightInset,
+            y: thumbY,
+            width: thumbW,
+            height: thumbH
+        )
+        return (thumbRect, maxScrollY, trackTravel)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let geom = thumbGeometry() else { return }
+        let active = isHovered || isScrolling || isDragging
+        let alpha: CGFloat = active ? 0.56 : 0.22
+        NSColor.labelColor.withAlphaComponent(alpha).setFill()
+        let r = geom.thumbRect.width / 2.0
+        NSBezierPath(roundedRect: geom.thumbRect, xRadius: r, yRadius: r).fill()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let sv = scrollView, let geom = thumbGeometry() else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        isDragging = true
+        dragStartY = pt.y
+        dragStartScrollY = sv.contentView.bounds.origin.y
+        // If clicked outside the thumb, jump smoothly to that position
+        if !geom.thumbRect.insetBy(dx: -4, dy: -2).contains(pt) {
+            let insetY: CGFloat = 6.0
+            let frac = max(0, min(1, (pt.y - insetY - geom.thumbRect.height / 2) / geom.trackTravel))
+            let newY = frac * geom.maxScrollY
+            sv.contentView.scroll(to: NSPoint(x: 0, y: newY))
+            sv.reflectScrolledClipView(sv.contentView)
+            dragStartScrollY = newY
+        }
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging, let sv = scrollView, let geom = thumbGeometry() else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let deltaY = pt.y - dragStartY
+        let deltaScroll = (deltaY / geom.trackTravel) * geom.maxScrollY
+        let newY = max(0, min(geom.maxScrollY, dragStartScrollY + deltaScroll))
+        sv.contentView.scroll(to: NSPoint(x: 0, y: newY))
+        sv.reflectScrolledClipView(sv.contentView)
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        isDragging = false
+        needsDisplay = true
+    }
+}
+
+private final class MaskedScrollContainerView: NSView {
+    let scrollView = NSScrollView()
+    let scrollbar = CustomScrollbarView()
+    private let fadeMaskLayer = CAGradientLayer()
+    private var boundsObs: NSObjectProtocol?
+    private var frameObs: NSObjectProtocol?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        let clip = FlippedClipView()
+        clip.drawsBackground = false
+        clip.postsBoundsChangedNotifications = true
+        scrollView.contentView = clip
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.wantsLayer = true
+
+        // Apply top (when scrolled) + 16px bottom fade mask ONLY to the scrollView (content), never to the scrollbar!
+        fadeMaskLayer.colors = [
+            NSColor.clear.cgColor,
+            NSColor.black.cgColor,
+            NSColor.black.cgColor,
+            NSColor.clear.cgColor
+        ]
+        scrollView.layer?.mask = fadeMaskLayer
+
+        scrollbar.scrollView = scrollView
+
+        addSubview(scrollView)
+        addSubview(scrollbar)
+
+        boundsObs = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clip,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scrollbar.pulseScrolling()
+            self?.updateFadeMask()
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let obs = boundsObs { NotificationCenter.default.removeObserver(obs) }
+        if let obs = frameObs { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    func observeDocument(_ doc: NSView) {
+        if let obs = frameObs { NotificationCenter.default.removeObserver(obs) }
+        doc.postsFrameChangedNotifications = true
+        frameObs = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: doc,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scrollbar.needsDisplay = true
+            self?.updateFadeMask()
+        }
+    }
+
+    func updateFadeMask() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fadeMaskLayer.frame = scrollView.bounds
+        let isFlipped = scrollView.layer?.isGeometryFlipped ?? false
+        if isFlipped {
+            fadeMaskLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+            fadeMaskLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        } else {
+            fadeMaskLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+            fadeMaskLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        }
+
+        let h = max(1.0, scrollView.bounds.height)
+        let scrollY = max(0.0, scrollView.contentView.bounds.origin.y)
+        let docH = scrollView.documentView?.frame.height ?? 0
+        let canScrollDown = (docH - h - scrollY) > 2.0
+
+        // Smoothly ramp in a 12px top fade only once scrolled past the top
+        let topFadePx = min(12.0, scrollY)
+        let topStop = Double(topFadePx / h)
+
+        // Keep a clean 16px bottom fade whenever content overflows below
+        let bottomFadePx: CGFloat = canScrollDown ? 16.0 : 0.0
+        let bottomStop = Double(max(topStop, (h - bottomFadePx) / h))
+
+        let topColor = topFadePx > 0.5 ? NSColor.clear.cgColor : NSColor.black.cgColor
+        let bottomColor = bottomFadePx > 0.5 ? NSColor.clear.cgColor : NSColor.black.cgColor
+        fadeMaskLayer.colors = [topColor, NSColor.black.cgColor, NSColor.black.cgColor, bottomColor]
+        fadeMaskLayer.locations = [
+            0.0,
+            NSNumber(value: topStop),
+            NSNumber(value: bottomStop),
+            1.0
+        ]
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        scrollView.frame = bounds
+        scrollbar.frame = NSRect(x: bounds.width - 14, y: 0, width: 14, height: bounds.height)
+        updateFadeMask()
+        scrollbar.needsDisplay = true
+    }
+}
+
+private struct SubtleScrollView<Content: View>: NSViewRepresentable {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    func makeNSView(context: Context) -> MaskedScrollContainerView {
+        let container = MaskedScrollContainerView()
+        let host = NSHostingView(rootView: content)
+        host.translatesAutoresizingMaskIntoConstraints = false
+        container.scrollView.documentView = host
+        container.observeDocument(host)
+        context.coordinator.hostingView = host
+
+        if let clip = container.scrollView.contentView as? FlippedClipView {
+            NSLayoutConstraint.activate([
+                host.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+                host.topAnchor.constraint(equalTo: clip.topAnchor)
+            ])
+        }
+        return container
+    }
+
+    func updateNSView(_ container: MaskedScrollContainerView, context: Context) {
+        if let host = context.coordinator.hostingView {
+            host.rootView = content
+            host.layoutSubtreeIfNeeded()
+        }
+        container.scrollView.reflectScrolledClipView(container.scrollView.contentView)
+        container.updateFadeMask()
+        container.scrollbar.needsDisplay = true
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var hostingView: NSHostingView<Content>?
+    }
+}
+
+// MARK: - Main Control Panel View
 
 struct MenuPopoverView: View {
     @ObservedObject var settings = AppSettings.shared
     @ObservedObject var coordinator = AntiBurnCoordinator.shared
 
+    private struct TabItem: Identifiable, Equatable {
+        let id: Int
+        let title: String
+    }
+
+    private var visibleTabs: [TabItem] {
+        var tabs = [TabItem(id: 0, title: "Menu Bar")]
+        if settings.menuBarBlendStyle != .skyLightNativeAlpha {
+            tabs.append(TabItem(id: 1, title: "Clock"))
+        }
+        tabs.append(TabItem(id: 2, title: "Idle Dim"))
+        tabs.append(TabItem(id: 3, title: "Focus"))
+        return tabs
+    }
+
+    private var activeTabIndex: Int {
+        visibleTabs.firstIndex(where: { $0.id == settings.selectedPopoverTab }) ?? 0
+    }
+
+    private var tabAnimation: Animation {
+        // Critically damped (dampingFraction: 1.0) for zero overshoot/bounce, ~20% faster than before
+        .spring(response: 0.22, dampingFraction: 1.0)
+    }
+
+    private let panelWidth: CGFloat = 380
+    private let horizontalPadding: CGFloat = 18
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Header
-            HStack(spacing: 10) {
-                Image(systemName: settings.isEnabled ? "sparkles.tv.fill" : "tv.slash")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundColor(settings.isEnabled ? .cyan : .secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            // Top Controls Section
+            VStack(alignment: .leading, spacing: 12) {
+                // Header
+                HStack(spacing: 10) {
+                    Image(systemName: settings.isEnabled ? "sparkles.tv.fill" : "tv.slash")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(settings.isEnabled ? .cyan : .secondary)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("AntiBurn OLED Guard")
-                        .font(.system(size: 14, weight: .bold))
-                    Text(coordinator.activeDisplayNames.isEmpty ? "No External OLED Detected" : coordinator.activeDisplayNames.joined(separator: ", "))
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AntiBurn OLED Guard")
+                            .font(.system(size: 14, weight: .bold))
+                        Text(coordinator.activeDisplayNames.isEmpty ? "No Displays Selected" : coordinator.activeDisplayNames.joined(separator: ", "))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer()
+
+                    Toggle("", isOn: $settings.isEnabled)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
                 }
 
-                Spacer()
+                // Live Idle Timer Row (no box)
+                statusSummaryRow
 
-                Toggle("", isOn: $settings.isEnabled)
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-            }
-
-            // Live Idle Timer Row (no box) & Top-Level HDR Display Brightness Slider
-            statusSummaryCard
-
-            if coordinator.canAdjustHDRBrightness {
-                hdrBrightnessTopSection
-            }
-
-            sectionDivider
-
-            // Tab Picker for Clean Configuration
-            Picker("", selection: $settings.selectedPopoverTab) {
-                Text("Menu Bar").tag(0)
-                if settings.menuBarBlendStyle != .skyLightNativeAlpha {
-                    Text("Clock").tag(1)
-                }
-                Text("Idle Dim").tag(2)
-                Text("Focus").tag(3)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .onChange(of: settings.menuBarBlendStyle) { _, newStyle in
-                if newStyle == .skyLightNativeAlpha && settings.selectedPopoverTab == 1 {
-                    settings.selectedPopoverTab = 0
+                // Top-Level HDR Display Brightness Slider
+                if coordinator.canAdjustHDRBrightness {
+                    hdrBrightnessTopSection
                 }
             }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
 
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch settings.selectedPopoverTab {
-                    case 0:
-                        menuBarSettingsSection
-                    case 1:
-                        clockSettingsSection
-                    case 2:
-                        idleDimSettingsSection
-                    case 3:
-                        focusSettingsSection
-                    default:
-                        EmptyView()
+            Divider()
+                .padding(.horizontal, horizontalPadding)
+
+            // Full-Width Animated Segmented Tab Bar
+            animatedTabBar
+                .padding(.horizontal, horizontalPadding)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
+                .onChange(of: settings.menuBarBlendStyle) { _, newStyle in
+                    if newStyle == .skyLightNativeAlpha && settings.selectedPopoverTab == 1 {
+                        withAnimation(tabAnimation) {
+                            settings.selectedPopoverTab = 0
+                        }
                     }
                 }
-                .padding(.top, 4)
-                .padding(.bottom, 8)
-                .padding(.trailing, 4)
-            }
-            .frame(height: 270)
 
-            sectionDivider
+            // Edge-to-Edge Sliding Page Carousel extending all the way down to the bottom Divider
+            GeometryReader { geo in
+                let pageWidth = geo.size.width
+                HStack(spacing: 0) {
+                    ForEach(visibleTabs) { tab in
+                        SubtleScrollView {
+                            tabContent(for: tab.id)
+                                .padding(.horizontal, horizontalPadding)
+                                .padding(.top, 8)
+                                .padding(.bottom, 26)
+                                .frame(width: pageWidth, alignment: .leading)
+                        }
+                        .frame(width: pageWidth, height: geo.size.height)
+                    }
+                }
+                .offset(x: -CGFloat(activeTabIndex) * pageWidth)
+                .animation(tabAnimation, value: activeTabIndex)
+            }
+            .frame(height: 280)
+            .clipped()
+
+            Divider()
+                .padding(.horizontal, horizontalPadding)
 
             // Footer
             HStack(spacing: 12) {
-                Toggle("External Only", isOn: $settings.externalMonitorsOnly)
-                    .font(.system(size: 11))
-                    .controlSize(.small)
+                displaySelectorMenu
 
                 Toggle("Launch at Login", isOn: $settings.launchAtLogin)
                     .font(.system(size: 11))
@@ -98,24 +414,125 @@ struct MenuPopoverView: View {
                         Text("Quit")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundColor(.blue)
+                    .foregroundColor(.accentColor)
                 }
                 .buttonStyle(.plain)
             }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.top, 12)
+            .padding(.bottom, 14)
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 16)
-        .padding(.top, 18)
-        .frame(width: 380)
+        .frame(width: panelWidth)
     }
 
-    private var sectionDivider: some View {
+    // MARK: - Full-Width Animated Segmented Tab Bar
+    private var animatedTabBar: some View {
+        let tabs = visibleTabs
+        let count = max(1, tabs.count)
+        let currentIndex = activeTabIndex
+
+        return GeometryReader { geo in
+            let inset: CGFloat = 2
+            let tabWidth = (geo.size.width - inset * 2) / CGFloat(count)
+
+            ZStack(alignment: .leading) {
+                // Track background
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.primary.opacity(0.08))
+
+                // Sliding blue active indicator
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .fill(Color.accentColor)
+                    .shadow(color: Color.accentColor.opacity(0.28), radius: 2, x: 0, y: 1)
+                    .frame(width: tabWidth, height: geo.size.height - inset * 2)
+                    .offset(x: inset + CGFloat(currentIndex) * tabWidth)
+                    .animation(tabAnimation, value: currentIndex)
+
+                // Centered equal-width tab buttons
+                HStack(spacing: 0) {
+                    ForEach(tabs) { tab in
+                        let isSelected = (tab.id == settings.selectedPopoverTab)
+                        Button(action: {
+                            withAnimation(tabAnimation) {
+                                settings.selectedPopoverTab = tab.id
+                            }
+                        }) {
+                            Text(tab.title)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundColor(isSelected ? .white : .primary.opacity(0.78))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                                .animation(tabAnimation, value: settings.selectedPopoverTab)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, inset)
+            }
+        }
+        .frame(height: 28)
+    }
+
+    // MARK: - Per-Monitor Persistent Display Selector Menu
+    private var displaySelectorMenu: some View {
+        let displays = coordinator.connectedDisplays
+        let enabledCount = displays.filter {
+            settings.isDisplayEnabled(key: $0.id, isBuiltIn: $0.isBuiltIn)
+        }.count
+
+        return Menu {
+            if displays.isEmpty {
+                Text("No Displays Detected")
+            } else {
+                Text("Active Displays (Remembered)")
+                Divider()
+                ForEach(displays) { display in
+                    Toggle(isOn: Binding(
+                        get: { settings.isDisplayEnabled(key: display.id, isBuiltIn: display.isBuiltIn) },
+                        set: { newValue in
+                            settings.setDisplayEnabled(newValue, forKey: display.id)
+                            coordinator.handleDisplaySelectionChanged()
+                        }
+                    )) {
+                        Text("\(display.name) (\(display.subtitleTag))")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "display")
+                    .font(.system(size: 11, weight: .medium))
+                Text(displays.count <= 1 ? "Displays" : "Displays (\(enabledCount)/\(displays.count))")
+                    .font(.system(size: 11, weight: .medium))
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func tabContent(for tabID: Int) -> some View {
+        switch tabID {
+        case 0:
+            menuBarSettingsSection
+        case 1:
+            clockSettingsSection
+        case 2:
+            idleDimSettingsSection
+        case 3:
+            focusSettingsSection
+        default:
+            EmptyView()
+        }
+    }
+
+    private var innerDivider: some View {
         Divider()
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
     }
 
     // MARK: - Live Idle Timer Status Row (No Rounded Box)
-    private var statusSummaryCard: some View {
+    private var statusSummaryRow: some View {
         HStack {
             Label("Idle Timer:", systemImage: "timer")
                 .font(.system(size: 11.5, weight: .medium))
@@ -138,24 +555,16 @@ struct MenuPopoverView: View {
 
     // MARK: - Top-Level HDR Display Brightness Slider
     private var hdrBrightnessTopSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Label("HDR Display Brightness", systemImage: "sun.max.fill")
-                    .font(.system(size: 11.5, weight: .medium))
-                Spacer()
-                Text("\(Int((coordinator.hdrDisplayBrightness * 100).rounded()))%")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.secondary)
-            }
-            Slider(
-                value: Binding(
-                    get: { coordinator.hdrDisplayBrightness },
-                    set: { coordinator.setHDRDisplayBrightnessFromUser($0) }
-                ),
-                in: 0.02...1.0
-            )
-            .controlSize(.small)
-        }
+        sliderRow(
+            title: "HDR Display Brightness",
+            systemImage: "sun.max.fill",
+            value: Binding(
+                get: { coordinator.hdrDisplayBrightness },
+                set: { coordinator.setHDRDisplayBrightnessFromUser($0) }
+            ),
+            range: 0.02...1.0,
+            format: { "\(Int(($0 * 100).rounded()))%" }
+        )
     }
 
     // MARK: - Tab 0: Menu Bar Protection & Intent
@@ -194,18 +603,18 @@ struct MenuPopoverView: View {
                     Text("Match Dim %:")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(.secondary)
-                    Button("Match Focus Dim (\(Int(settings.focusBackdropDimStrength * 100))%)") {
+                    Button("Match Focus Dim (\(Int((settings.focusBackdropDimStrength * 100).rounded()))%)") {
                         settings.menuBarDimStrength = settings.focusBackdropDimStrength
                     }
                     .controlSize(.mini)
-                    Button("Match Idle Dim (\(Int(settings.idleDimAmount * 100))%)") {
+                    Button("Match Idle Dim (\(Int((settings.idleDimAmount * 100).rounded()))%)") {
                         settings.menuBarDimStrength = settings.idleDimAmount
                     }
                     .controlSize(.mini)
                 }
             }
 
-            sectionDivider
+            innerDivider
 
             Text("Mouse Proximity & Velocity Intent")
                 .font(.system(size: 11.5, weight: .semibold))
@@ -221,7 +630,7 @@ struct MenuPopoverView: View {
                 title: "Intent Pre-Fade Visibility",
                 value: $settings.menuBarIntentVisibility,
                 range: 0.20...0.85,
-                format: { "\(Int($0 * 100))%" }
+                format: { "\(Int(($0 * 100).rounded()))%" }
             )
 
             sliderRow(
@@ -248,13 +657,13 @@ struct MenuPopoverView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.cyan)
 
-            sectionDivider
+            innerDivider
 
             sliderRow(
                 title: "Clock Dimming Strength",
                 value: $settings.clockDimStrength,
                 range: 0.0...0.85,
-                format: { "\(Int($0 * 100))% Dimmed (\(Int((1.0 - $0) * 100))% Bright)" }
+                format: { "\(Int(($0 * 100).rounded()))% Dimmed (\(Int(((1.0 - $0) * 100).rounded()))% Bright)" }
             )
 
             sliderRow(
@@ -282,17 +691,22 @@ struct MenuPopoverView: View {
             Toggle("Fade Full Screen When Idle", isOn: $settings.idleDimmingEnabled)
                 .font(.system(size: 12, weight: .semibold))
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Idle Timeout")
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                    Text(formatDuration(settings.idleTimeoutSeconds))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
-                Slider(value: $settings.idleTimeoutSeconds, in: 15...900, step: 15)
-                    .controlSize(.small)
+            VStack(alignment: .leading, spacing: 8) {
+                // Smooth slider (no tick marks) that snaps to 15-second increments
+                sliderRow(
+                    title: "Idle Timeout",
+                    value: Binding(
+                        get: { settings.idleTimeoutSeconds },
+                        set: { newValue in
+                            let snapped = max(15.0, min(900.0, (newValue / 15.0).rounded() * 15.0))
+                            if snapped != settings.idleTimeoutSeconds {
+                                settings.idleTimeoutSeconds = snapped
+                            }
+                        }
+                    ),
+                    range: 15...900,
+                    format: { formatDuration($0) }
+                )
 
                 HStack(spacing: 6) {
                     ForEach([30.0, 60.0, 180.0, 300.0, 600.0], id: \.self) { preset in
@@ -302,7 +716,6 @@ struct MenuPopoverView: View {
                         .controlSize(.mini)
                     }
                 }
-                .padding(.top, 2)
             }
 
             sliderRow(
@@ -318,7 +731,7 @@ struct MenuPopoverView: View {
             Toggle("Use Native HDR Brightness Control When in HDR", isOn: $settings.preferHardwareBrightnessInHDR)
                 .font(.system(size: 11))
 
-            sectionDivider
+            innerDivider
 
             Toggle("Smart Pause During Calls & Video", isOn: $settings.pauseIdleOnCallsAndMedia)
                 .font(.system(size: 11.5, weight: .semibold))
@@ -337,7 +750,7 @@ struct MenuPopoverView: View {
         }
     }
 
-    // MARK: - Tab 3: Active Window Focus Backdrop (Idea #1)
+    // MARK: - Tab 3: Active Window Focus Backdrop
     private var focusSettingsSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             Toggle("Dim Background Behind Focused Window", isOn: $settings.focusBackdropDimmingEnabled)
@@ -381,7 +794,7 @@ struct MenuPopoverView: View {
             .pickerStyle(.radioGroup)
             .font(.system(size: 11))
 
-            sectionDivider
+            innerDivider
 
             Toggle("Also Cover Menu Bar With Focus Dim", isOn: $settings.focusDimCoversMenuBar)
                 .font(.system(size: 11.5, weight: .semibold))
@@ -393,9 +806,10 @@ struct MenuPopoverView: View {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Unified Slider Row
     private func sliderRow(
         title: String,
+        systemImage: String? = nil,
         value: Binding<Double>,
         range: ClosedRange<Double>,
         format: (Double) -> String,
@@ -403,8 +817,13 @@ struct MenuPopoverView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
+                if let icon = systemImage {
+                    Label(title, systemImage: icon)
+                        .font(.system(size: 11, weight: .medium))
+                } else {
+                    Text(title)
+                        .font(.system(size: 11, weight: .medium))
+                }
                 Spacer()
                 Text(format(value.wrappedValue))
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))

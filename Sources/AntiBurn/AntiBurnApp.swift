@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 
 final class ControlPanelWindow: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -11,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelWindow: ControlPanelWindow!
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
+    private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure only a single instance of AntiBurn runs at any time
@@ -64,6 +66,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private static func makeRoundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let edgeLength = cornerRadius * 2.0 + 1.0
+        let image = NSImage(size: NSSize(width: edgeLength, height: edgeLength), flipped: false) { rect in
+            let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+            NSColor.black.setFill()
+            path.fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: cornerRadius, left: cornerRadius, bottom: cornerRadius, right: cornerRadius)
+        image.resizingMode = .stretch
+        return image
+    }
+
     private func setupControlPanel() {
         let hostingController = NSHostingController(rootView: MenuPopoverView())
         let size = hostingController.view.fittingSize
@@ -74,9 +89,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
+        visualEffect.maskImage = Self.makeRoundedMaskImage(cornerRadius: 12)
         visualEffect.wantsLayer = true
         visualEffect.layer?.cornerRadius = 12
         visualEffect.layer?.masksToBounds = true
+        visualEffect.layer?.borderWidth = 0.5
+        visualEffect.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
 
         hostingController.view.frame = visualEffect.bounds
         hostingController.view.autoresizingMask = [.width, .height]
@@ -96,6 +114,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.contentView = visualEffect
         self.panelWindow = panel
+
+        // Dynamically resize the panel (keeping its top edge pinned) when top-level sections appear/disappear (e.g. HDR brightness slider)
+        AntiBurnCoordinator.shared.$canAdjustHDRBrightness
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.resizePanelToFit(animated: true)
+                }
+            }
+            .store(in: &cancellables)
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self, self.panelWindow.isVisible else { return }
@@ -133,6 +162,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func resizePanelToFit(animated: Bool) {
+        guard let panel = panelWindow,
+              let hostingView = panel.contentView?.subviews.first else { return }
+        hostingView.layoutSubtreeIfNeeded()
+        let fit = hostingView.fittingSize
+        guard fit.height > 100 else { return }
+        let oldFrame = panel.frame
+        let newHeight = fit.height
+        guard abs(oldFrame.height - newHeight) > 0.5 else { return }
+        // Keep the top edge of the panel pinned below the menu bar
+        let newFrame = NSRect(
+            x: oldFrame.origin.x,
+            y: oldFrame.maxY - newHeight,
+            width: 380,
+            height: newHeight
+        )
+        panel.setFrame(newFrame, display: true, animate: animated)
+        panel.invalidateShadow()
+    }
+
     private func togglePanel(_ sender: NSView) {
         if panelWindow.isVisible {
             closePanel()
@@ -152,6 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let fit = hostingView.fittingSize
             if fit.height > 100 {
                 panelWindow.setContentSize(NSSize(width: 380, height: fit.height))
+                panelWindow.invalidateShadow()
             }
         }
 

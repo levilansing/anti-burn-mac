@@ -249,6 +249,15 @@ final class MenuBarOverlayController {
         }
 
         let targetScreens = DisplayBrightnessController.shared.targetScreens()
+        if targetScreens.isEmpty {
+            SkyLightMenuBarBridge.shared.restoreFullAlpha()
+            for (_, win) in windowsByDisplay {
+                win.orderOut(nil)
+            }
+            windowsByDisplay.removeAll()
+            viewsByDisplay.removeAll()
+            return
+        }
         let activeIDs = Set(targetScreens.map { $0.displayID })
 
         for (id, win) in windowsByDisplay where !activeIDs.contains(id) {
@@ -315,7 +324,10 @@ final class MenuBarOverlayController {
         let settings = AppSettings.shared
         let active = settings.isEnabled &&
             (settings.menuBarDimmingEnabled || (settings.focusBackdropDimmingEnabled && settings.focusDimCoversMenuBar))
-        guard active else {
+        guard active, !viewsByDisplay.isEmpty else {
+            if viewsByDisplay.isEmpty {
+                SkyLightMenuBarBridge.shared.restoreFullAlpha()
+            }
             return
         }
 

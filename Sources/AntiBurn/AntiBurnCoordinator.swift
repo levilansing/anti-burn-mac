@@ -1,6 +1,21 @@
 import AppKit
 import Combine
 
+struct ConnectedDisplayInfo: Identifiable, Equatable {
+    let id: String          // persistentDisplayKey
+    let displayID: CGDirectDisplayID
+    let name: String
+    let isBuiltIn: Bool
+    let isHDR: Bool
+
+    var subtitleTag: String {
+        if isBuiltIn {
+            return isHDR ? "Built-in • HDR" : "Built-in"
+        }
+        return isHDR ? "External • HDR" : "External"
+    }
+}
+
 final class AntiBurnCoordinator: ObservableObject {
     static let shared = AntiBurnCoordinator()
 
@@ -12,6 +27,7 @@ final class AntiBurnCoordinator: ObservableObject {
     @Published var menuBarStateText: String = "Dimmed (Protected)"
     @Published var menuBarVisibilityPercent: Int = 0
     @Published var activeDisplayNames: [String] = []
+    @Published var connectedDisplays: [ConnectedDisplayInfo] = []
     @Published var isHDRActiveOnPrimaryTarget: Bool = false
     @Published var canAdjustHDRBrightness: Bool = false
     @Published var hdrDisplayBrightness: Double = 0.60
@@ -69,6 +85,15 @@ final class AntiBurnCoordinator: ObservableObject {
         focusBackdropController.updateBackdropOrdering()
     }
 
+    func handleDisplaySelectionChanged() {
+        refreshDisplayInfo()
+        menuBarController.rebuildWindows()
+        menuBarController.refreshSettings()
+        focusBackdropController.updateBackdropOrdering()
+        focusBackdropController.renderBackdrops()
+        idleDimmerController.refreshLiveIfActive()
+    }
+
     private func onSettingsChanged() {
         refreshDisplayInfo()
         menuBarController.refreshSettings()
@@ -79,6 +104,15 @@ final class AntiBurnCoordinator: ObservableObject {
     }
 
     func refreshDisplayInfo() {
+        connectedDisplays = NSScreen.screens.map { screen in
+            ConnectedDisplayInfo(
+                id: screen.persistentDisplayKey,
+                displayID: screen.displayID,
+                name: screen.localizedName,
+                isBuiltIn: screen.isBuiltInDisplay,
+                isHDR: screen.isHDRActive
+            )
+        }
         let targets = DisplayBrightnessController.shared.targetScreens()
         activeDisplayNames = targets.map { screen in
             let hdrTag = screen.isHDRActive ? "HDR" : "SDR"

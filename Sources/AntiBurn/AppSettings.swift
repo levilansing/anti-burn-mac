@@ -36,6 +36,8 @@ final class AppSettings: ObservableObject {
     // MARK: - General / Display
     @Published var isEnabled: Bool { didSet { save("isEnabled", isEnabled) } }
     @Published var externalMonitorsOnly: Bool { didSet { save("externalMonitorsOnly", externalMonitorsOnly) } }
+    /// Per-monitor persistent enablement keyed by hardware display key (`vendor-model-serial`)
+    @Published var enabledDisplayKeys: [String: Bool] { didSet { save("enabledDisplayKeys", enabledDisplayKeys) } }
     @Published var launchAtLogin: Bool { didSet { save("launchAtLogin", launchAtLogin); LaunchAtLoginManager.shared.setEnabled(launchAtLogin) } }
 
     // MARK: - Menu Bar Dimming & Intent Detection
@@ -108,6 +110,7 @@ final class AppSettings: ObservableObject {
 
         self.isEnabled = loaded["isEnabled"] as? Bool ?? true
         self.externalMonitorsOnly = loaded["externalMonitorsOnly"] as? Bool ?? true
+        self.enabledDisplayKeys = loaded["enabledDisplayKeys"] as? [String: Bool] ?? [:]
         self.launchAtLogin = loaded["launchAtLogin"] as? Bool ?? true
 
         self.menuBarDimmingEnabled = loaded["menuBarDimmingEnabled"] as? Bool ?? true
@@ -139,6 +142,20 @@ final class AppSettings: ObservableObject {
         self.focusDimCoversMenuBar = loaded["focusDimCoversMenuBar"] as? Bool ?? true
 
         self.isLoading = false
+    }
+
+    func isDisplayEnabled(key: String, isBuiltIn: Bool) -> Bool {
+        if let saved = enabledDisplayKeys[key] {
+            return saved
+        }
+        // Smart default for newly seen displays: enable external monitors, skip built-in if externalMonitorsOnly was set
+        return externalMonitorsOnly ? !isBuiltIn : true
+    }
+
+    func setDisplayEnabled(_ enabled: Bool, forKey key: String) {
+        var updated = enabledDisplayKeys
+        updated[key] = enabled
+        enabledDisplayKeys = updated
     }
 
     private func save(_ key: String, _ value: Any) {
