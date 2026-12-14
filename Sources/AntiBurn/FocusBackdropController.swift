@@ -3,10 +3,13 @@ import CoreGraphics
 import QuartzCore
 
 final class FocusBackdropController {
-    /// Full-screen backdrop window that ALWAYS stays at steady `maxOpacity` right below the currently focused window
-    private var backdropWindows: [CGDirectDisplayID: NSWindow] = [:]
-    /// Bounded window-sized overlay used strictly during 150ms transitions to fade the outgoing window (`0 -> maxOpacity`)
-    private var outgoingFadeWindows: [CGDirectDisplayID: NSWindow] = [:]
+    /// Full-screen backdrop panel that ALWAYS stays at steady `maxOpacity` right below the currently focused window
+    private var backdropWindows: [CGDirectDisplayID: NSPanel] = [:]
+    /// Bounded window-sized overlay panel used strictly during 150ms transitions to fade the outgoing window (`0 -> maxOpacity`)
+    private var outgoingFadeWindows: [CGDirectDisplayID: NSPanel] = [:]
+    /// Tracks the last anchor WID each display's backdrop was ordered below so we don't spam `order(.below)` at 60Hz (e.g. during Mission Control)
+    private var lastOrderedAnchorWID: [CGDirectDisplayID: Int] = [:]
+    private var isSuppressedForMissionControl: Bool = false
 
     private var currentFocusedWID: Int? = nil
     private var currentFocusedPID: pid_t = 0
@@ -72,18 +75,26 @@ final class FocusBackdropController {
             object: nil
         )
 
+        reinstallGlobalMonitors()
+        updateBackdropOrdering()
+    }
+
+    func reinstallGlobalMonitors() {
+        if let m = globalMouseDownMonitor { NSEvent.removeMonitor(m); globalMouseDownMonitor = nil }
+        if let k = globalKeyMonitor { NSEvent.removeMonitor(k); globalKeyMonitor = nil }
+
         globalMouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             DispatchQueue.main.async {
+                self?.lastOrderedAnchorWID.removeAll()
                 self?.updateBackdropOrdering()
             }
         }
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] _ in
             DispatchQueue.main.async {
+                self?.lastOrderedAnchorWID.removeAll()
                 self?.updateBackdropOrdering()
             }
         }
-
-        updateBackdropOrdering()
     }
 
     func stop() {
@@ -96,6 +107,8 @@ final class FocusBackdropController {
         for (_, win) in outgoingFadeWindows { win.orderOut(nil) }
         backdropWindows.removeAll()
         outgoingFadeWindows.removeAll()
+        lastOrderedAnchorWID.removeAll()
+        isSuppressedForMissionControl = false
         currentFocusedWID = nil
         currentFocusedPID = 0
         outgoingFocusedWID = nil
@@ -121,6 +134,7 @@ final class FocusBackdropController {
     }
 
     @objc private func activeAppDidChange(_ note: Notification) {
+        lastOrderedAnchorWID.removeAll()
         updateBackdropOrdering()
     }
 
@@ -138,7 +152,27 @@ final class FocusBackdropController {
             currentFocusedWID = nil
             currentFocusedPID = 0
             outgoingFocusedWID = nil
+            lastOrderedAnchorWID.removeAll()
             return
+        }
+
+        // Hide overlays immediately while Mission Control / App Exposé is open!
+        if isMissionControlOrExposeActive() {
+            if !isSuppressedForMissionControl {
+                isSuppressedForMissionControl = true
+                lastOrderedAnchorWID.removeAll()
+                for (_, win) in backdropWindows where win.isVisible {
+                    win.orderOut(nil)
+                }
+                for (_, win) in outgoingFadeWindows where win.isVisible {
+                    win.orderOut(nil)
+                }
+            }
+            return
+        } else if isSuppressedForMissionControl {
+            isSuppressedForMissionControl = false
+            lastOrderedAnchorWID.removeAll()
+            renderBackdrops()
         }
 
         // Check if the current Space has a full-screen window (covers >= 98% of the screen, including y == 0 where the menu bar normally sits):
@@ -149,6 +183,7 @@ final class FocusBackdropController {
             currentFocusedWID = nil
             currentFocusedPID = 0
             outgoingFocusedWID = nil
+            lastOrderedAnchorWID.removeAll()
             renderBackdrops()
             return
         }
@@ -253,11 +288,15 @@ final class FocusBackdropController {
         }
 
         if needsRender || globalProgress > 0.001 {
-            renderBackdrops()
+            if !isSuppressedForMissionControl {
+                renderBackdrops()
+            }
         }
     }
 
     func renderBackdrops() {
+        guard !isSuppressedForMissionControl else { return }
+
         NSAnimationContext.beginGrouping()
         NSAnimationContext.current.duration = 0
         CATransaction.begin()
@@ -275,6 +314,7 @@ final class FocusBackdropController {
         for (id, win) in backdropWindows where !activeIDs.contains(id) {
             win.orderOut(nil)
             backdropWindows.removeValue(forKey: id)
+            lastOrderedAnchorWID.removeValue(forKey: id)
         }
         for (id, win) in outgoingFadeWindows where !activeIDs.contains(id) {
             win.orderOut(nil)
@@ -296,15 +336,25 @@ final class FocusBackdropController {
 
             guard globalProgress > 0.002 else {
                 bWin.alphaValue = 0.0
+                if bWin.isVisible { bWin.orderOut(nil) }
                 outWin.alphaValue = 0.0
+                if outWin.isVisible { outWin.orderOut(nil) }
+                lastOrderedAnchorWID.removeValue(forKey: id)
                 continue
             }
 
-            bWin.alphaValue = CGFloat(globalProgress * maxOpacity)
+            let targetAlpha = CGFloat(globalProgress * maxOpacity)
+            if abs(bWin.alphaValue - targetAlpha) > 0.001 {
+                bWin.alphaValue = targetAlpha
+            }
 
             guard let wid = currentFocusedWID else {
-                bWin.orderFrontRegardless()
+                if !bWin.isVisible || lastOrderedAnchorWID[id] != -1 {
+                    bWin.orderFrontRegardless()
+                    lastOrderedAnchorWID[id] = -1
+                }
                 outWin.alphaValue = 0.0
+                if outWin.isVisible { outWin.orderOut(nil) }
                 continue
             }
 
@@ -317,6 +367,7 @@ final class FocusBackdropController {
                 //    by macOS WindowServer (which was causing the bright -> dim -> bright flash on non-overlapping windows!).
                 let p = windowSwitchProgress
                 bWin.order(.below, relativeTo: oldWID)
+                lastOrderedAnchorWID[id] = oldWID
 
                 let outAppKitRect = cgWindowRectToAppKit(outgoingFocusedBounds, primaryScreen: NSScreen.screens.first)
                 if outWin.frame != outAppKitRect {
@@ -325,8 +376,12 @@ final class FocusBackdropController {
                 outWin.order(.below, relativeTo: wid)
                 outWin.alphaValue = CGFloat(p * maxOpacity)
             } else {
-                bWin.order(.below, relativeTo: wid)
+                if !bWin.isVisible || lastOrderedAnchorWID[id] != wid {
+                    bWin.order(.below, relativeTo: wid)
+                    lastOrderedAnchorWID[id] = wid
+                }
                 outWin.alphaValue = 0.0
+                if outWin.isVisible { outWin.orderOut(nil) }
             }
         }
     }
@@ -341,28 +396,29 @@ final class FocusBackdropController {
         )
     }
 
-    private func ensureOverlayWindow(in dict: inout [CGDirectDisplayID: NSWindow], id: CGDirectDisplayID, frame: NSRect, rounded: Bool) -> NSWindow {
+    private func ensureOverlayWindow(in dict: inout [CGDirectDisplayID: NSPanel], id: CGDirectDisplayID, frame: NSRect, rounded: Bool) -> NSPanel {
         if let existing = dict[id] {
             if frame != .zero && existing.frame != frame {
                 existing.setFrame(frame, display: true)
             }
             return existing
         }
-        let win = NSWindow(
+        let win = NSPanel(
             contentRect: frame == .zero ? NSRect(x: 0, y: 0, width: 100, height: 100) : frame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
+        win.hidesOnDeactivate = false
         win.level = .normal
         win.isOpaque = false
         win.backgroundColor = rounded ? .clear : .black
         win.hasShadow = false
         win.ignoresMouseEvents = true
         win.animationBehavior = .none
-        // Do NOT include `.fullScreenAuxiliary` on Focus Dim windows!
-        // `.fullScreenAuxiliary` forces windows into full-screen Spaces AND places them in a sub-layer ABOVE the full-screen app!
-        win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+        // `.transient` ensures Mission Control / Exposé automatically hides Focus Dim overlays and NEVER renders them as window tiles!
+        // Do NOT include `.fullScreenAuxiliary` on Focus Dim panels (would force them into full-screen Spaces above full-screen apps).
+        win.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
         win.alphaValue = 0.0
 
         if rounded {
@@ -377,6 +433,35 @@ final class FocusBackdropController {
 
         dict[id] = win
         return win
+    }
+
+    /// Detects when macOS Mission Control / App Exposé is currently open by inspecting Dock's Exposé overlay windows.
+    private func isMissionControlOrExposeActive() -> Bool {
+        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let screens = NSScreen.screens
+        let minScreenW = screens.map(\.frame.width).min() ?? 1000.0
+        var largeDockOverlayCount = 0
+        for info in windowList {
+            guard (info[kCGWindowOwnerName as String] as? String) == "Dock",
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer >= 18 && layer <= 21,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let w = bounds["Width"] as? Double,
+                  let h = bounds["Height"] as? Double else {
+                continue
+            }
+            // Layer 18 (`kCGDockExposeWindowLevel`) is specifically created by Dock for Mission Control / Exposé
+            if layer == 18 && w >= minScreenW * 0.5 && h >= 80.0 {
+                return true
+            }
+            if w >= minScreenW * 0.5 && h >= 80.0 {
+                largeDockOverlayCount += 1
+            }
+        }
+        // Outside Mission Control, Dock has at most 1 large layer-20 window per display (the Dock itself).
+        return largeDockOverlayCount > max(1, screens.count)
     }
 
     private func isFullScreenWindowActiveOnAnyTargetScreen() -> Bool {

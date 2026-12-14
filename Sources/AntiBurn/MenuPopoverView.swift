@@ -287,6 +287,7 @@ private struct SubtleScrollView<Content: View>: NSViewRepresentable {
 struct MenuPopoverView: View {
     @ObservedObject var settings = AppSettings.shared
     @ObservedObject var coordinator = AntiBurnCoordinator.shared
+    @ObservedObject var permissions = PermissionsManager.shared
 
     private struct TabItem: Identifiable, Equatable {
         let id: Int
@@ -340,6 +341,10 @@ struct MenuPopoverView: View {
                     Toggle("", isOn: $settings.isEnabled)
                         .toggleStyle(.switch)
                         .labelsHidden()
+                }
+
+                if !permissions.hasAccessibility {
+                    accessibilityPermissionBanner
                 }
 
                 // Live Idle Timer Row (no box)
@@ -529,6 +534,46 @@ struct MenuPopoverView: View {
     private var innerDivider: some View {
         Divider()
             .padding(.vertical, 2)
+    }
+
+    // MARK: - Accessibility Permission Warning Banner
+    private var accessibilityPermissionBanner: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.orange)
+                Text("Accessibility Permission Needed")
+                    .font(.system(size: 12, weight: .bold))
+                Spacer()
+            }
+
+            Text("Grant Accessibility access so Focus Dim tracks keyboard window switches (Cmd+Tab, Cmd+~) and global clicks reliably.")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button("Open Accessibility Settings") {
+                    permissions.openAccessibilitySettings()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+
+                Button("Reveal App") {
+                    permissions.revealAppBundleInFinder()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+        }
     }
 
     // MARK: - Live Idle Timer Status Row (No Rounded Box)

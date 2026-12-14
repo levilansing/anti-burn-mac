@@ -6,8 +6,14 @@ enum IdleDimMethod: String {
     case softwareOverlay = "Full-Screen Dimming Overlay"
 }
 
+private final class UnconstrainedIdleOverlayPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        return frameRect
+    }
+}
+
 final class IdleDimmerController {
-    private var overlayWindows: [CGDirectDisplayID: NSWindow] = [:]
+    private var overlayWindows: [CGDirectDisplayID: NSPanel] = [:]
 
     /// Current animated dim progress (0.0 = normal, 1.0 = fully dimmed to configured %)
     private(set) var currentDimProgress: Double = 0.0
@@ -226,26 +232,29 @@ final class IdleDimmerController {
 
     private func applySoftwareOverlay(for screen: NSScreen, alpha: CGFloat) {
         let id = screen.displayID
-        let win: NSWindow
+        let win: NSPanel
         if let existing = overlayWindows[id] {
             win = existing
             if win.frame != screen.frame {
                 win.setFrame(screen.frame, display: true)
             }
         } else {
-            let newWin = NSWindow(
+            let newWin = UnconstrainedIdleOverlayPanel(
                 contentRect: screen.frame,
-                styleMask: [.borderless],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
+            newWin.hidesOnDeactivate = false
             newWin.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+            newWin.setFrame(screen.frame, display: false)
             newWin.isOpaque = false
             newWin.backgroundColor = .black
             newWin.hasShadow = false
             newWin.ignoresMouseEvents = true
             newWin.animationBehavior = .none
-            newWin.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            // `.transient` hides the idle dimming overlay automatically during Mission Control / Exposé!
+            newWin.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary, .ignoresCycle]
             overlayWindows[id] = newWin
             win = newWin
         }
